@@ -1,5 +1,7 @@
 const DEFAULT_BACKEND_URL = "http://127.0.0.1:8765";
 const MAX_PAGE_CHARS = 28000;
+const STREAM_INTERVAL_MS = 28;
+const STREAM_CHARS_PER_TICK = 3;
 
 const toggleSettingsBtn = document.getElementById("toggleSettingsBtn");
 const settingsPanel = document.getElementById("settingsPanel");
@@ -49,14 +51,40 @@ function setLoading(isLoading, titleText = "Scanning webpage text...") {
   scanBtn.disabled = isLoading;
 }
 
-function createDetailParagraph(label, value) {
+function streamText(targetEl, text) {
+  const full = text || "";
+  if (!full) {
+    targetEl.textContent = "";
+    return Promise.resolve();
+  }
+
+  return new Promise((resolve) => {
+    let index = 0;
+    targetEl.textContent = "";
+    targetEl.classList.add("stream-cursor");
+
+    const timerId = setInterval(() => {
+      index = Math.min(index + STREAM_CHARS_PER_TICK, full.length);
+      targetEl.textContent = full.slice(0, index);
+      if (index >= full.length) {
+        clearInterval(timerId);
+        targetEl.classList.remove("stream-cursor");
+        resolve();
+      }
+    }, STREAM_INTERVAL_MS);
+  });
+}
+
+function createDetailParagraph(label, value, streamTarget = false) {
   const p = document.createElement("p");
   p.className = "claim-detail";
   const strong = document.createElement("strong");
   strong.textContent = `${label}: `;
   p.appendChild(strong);
-  p.appendChild(document.createTextNode(value || "N/A"));
-  return p;
+  const span = document.createElement("span");
+  span.textContent = streamTarget ? "" : value || "N/A";
+  p.appendChild(span);
+  return { p, span };
 }
 
 function isSafeHttpUrl(url) {
@@ -86,7 +114,7 @@ async function refreshServerStatus(backendUrl) {
   }
 }
 
-function renderResults(result) {
+async function renderResults(result, { animate = false } = {}) {
   resultsContainer.classList.remove("hidden");
 
   const overallNum = Number(result.overall_score);
@@ -97,75 +125,12 @@ function renderResults(result) {
       : overallNum.toFixed(1);
 
   overallScoreBadge.className = `overall-score ${getScoreClass(overallNum)}`;
-  overallSummary.textContent =
+  const summaryText =
     result.summary || "Completed fact-check of the webpage.";
 
   const claims = Array.isArray(result.claims) ? result.claims : [];
   claimsCount.textContent = String(claims.length);
   claimsList.innerHTML = "";
-
-  if (claims.length === 0) {
-    const emptyCard = document.createElement("div");
-    emptyCard.className = "card";
-    emptyCard.textContent =
-      "No specific verifiable factual claims were detected on this page.";
-    claimsList.appendChild(emptyCard);
-  } else {
-    for (const item of claims) {
-      const card = document.createElement("article");
-      card.className = "claim-card";
-
-      const topRow = document.createElement("div");
-      topRow.className = "claim-top";
-
-      const verdictBadge = document.createElement("span");
-      const scoreClass = getScoreClass(item.score);
-      verdictBadge.className = `verdict-badge ${scoreClass}`;
-      verdictBadge.textContent = item.verdict || "Unverified";
-
-      const scorePill = document.createElement("span");
-      scorePill.className = `claim-score-pill ${scoreClass}`;
-      const scoreText =
-        item.score !== undefined && item.score !== null ? `${item.score}/10` : "--/10";
-      scorePill.textContent = scoreText;
-
-      topRow.appendChild(verdictBadge);
-      topRow.appendChild(scorePill);
-      card.appendChild(topRow);
-
-      const claimEl = document.createElement("p");
-      claimEl.className = "claim-text";
-      claimEl.textContent = item.claim || "";
-      card.appendChild(claimEl);
-
-      card.appendChild(
-        createDetailParagraph("Needs verification", item.needs_verification)
-      );
-      card.appendChild(
-        createDetailParagraph("Evidence", item.evidence_comparison)
-      );
-
-      const citations = Array.isArray(item.citations) ? item.citations : [];
-      const validCitations = citations.filter((c) => c?.url && isSafeHttpUrl(c.url));
-      if (validCitations.length > 0) {
-        const citationsRow = document.createElement("div");
-        citationsRow.className = "citations";
-        for (const cite of validCitations) {
-          const link = document.createElement("a");
-          link.className = "citation-link";
-          link.href = cite.url;
-          link.target = "_blank";
-          link.rel = "noopener noreferrer";
-          link.textContent = cite.title || cite.url;
-          link.title = cite.url;
-          citationsRow.appendChild(link);
-        }
-        card.appendChild(citationsRow);
-      }
-
-      claimsList.appendChild(card);
-    }
-  }
 
   const groundingSources = Array.isArray(result.groundingSources)
     ? result.groundingSources.filter((s) => s?.url && isSafeHttpUrl(s.url))
@@ -186,6 +151,89 @@ function renderResults(result) {
     }
   } else {
     groundingSection.classList.add("hidden");
+  }
+
+  if (animate) {
+    await streamText(overallSummary, summaryText);
+  } else {
+    overallSummary.textContent = summaryText;
+  }
+
+  if (claims.length === 0) {
+    const emptyCard = document.createElement("div");
+    emptyCard.className = "card";
+    emptyCard.textContent =
+      "No specific verifiable factual claims were detected on this page.";
+    claimsList.appendChild(emptyCard);
+    return;
+  }
+
+  for (const item of claims) {
+    const card = document.createElement("article");
+    card.className = "claim-card";
+
+    const topRow = document.createElement("div");
+    topRow.className = "claim-top";
+
+    const verdictBadge = document.createElement("span");
+    const scoreClass = getScoreClass(item.score);
+    verdictBadge.className = `verdict-badge ${scoreClass}`;
+    verdictBadge.textContent = item.verdict || "Unverified";
+
+    const scorePill = document.createElement("span");
+    scorePill.className = `claim-score-pill ${scoreClass}`;
+    const scoreText =
+      item.score !== undefined && item.score !== null ? `${item.score}/10` : "--/10";
+    scorePill.textContent = scoreText;
+
+    topRow.appendChild(verdictBadge);
+    topRow.appendChild(scorePill);
+    card.appendChild(topRow);
+
+    const claimEl = document.createElement("p");
+    claimEl.className = "claim-text";
+    claimEl.textContent = animate ? "" : item.claim || "";
+    card.appendChild(claimEl);
+
+    const verifyDetail = createDetailParagraph(
+      "Needs verification",
+      item.needs_verification,
+      animate
+    );
+    card.appendChild(verifyDetail.p);
+
+    const evidenceDetail = createDetailParagraph(
+      "Evidence",
+      item.evidence_comparison,
+      animate
+    );
+    card.appendChild(evidenceDetail.p);
+
+    const citations = Array.isArray(item.citations) ? item.citations : [];
+    const validCitations = citations.filter((c) => c?.url && isSafeHttpUrl(c.url));
+    if (validCitations.length > 0) {
+      const citationsRow = document.createElement("div");
+      citationsRow.className = "citations";
+      for (const cite of validCitations) {
+        const link = document.createElement("a");
+        link.className = "citation-link";
+        link.href = cite.url;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        link.textContent = cite.title || cite.url;
+        link.title = cite.url;
+        citationsRow.appendChild(link);
+      }
+      card.appendChild(citationsRow);
+    }
+
+    claimsList.appendChild(card);
+
+    if (animate) {
+      await streamText(claimEl, item.claim || "");
+      await streamText(verifyDetail.span, item.needs_verification || "N/A");
+      await streamText(evidenceDetail.span, item.evidence_comparison || "N/A");
+    }
   }
 }
 
@@ -299,27 +347,87 @@ scanBtn.addEventListener("click", async () => {
     }
 
     const pageText = fullText.slice(0, MAX_PAGE_CHARS);
-    setLoading(true, "Fact-checking claims via .env backend...");
+    setLoading(true, "Connecting to .env backend...");
 
-    const response = await chrome.runtime.sendMessage({
-      type: "FACT_CHECK_PAGE",
-      payload: {
-        backendUrl: effectiveUrl,
-        pageTitle: activeTab.title || "",
-        pageUrl: activeTab.url || "",
-        pageText,
-      },
-    });
-
-    if (!response?.ok) {
-      throw new Error(response?.error || "Fact-check request failed.");
+    const base = effectiveUrl.trim().replace(/\/+$/, "");
+    let response;
+    try {
+      response = await fetch(`${base}/api/fact-check/stream`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          pageTitle: activeTab.title || "",
+          pageUrl: activeTab.url || "",
+          pageText,
+        }),
+      });
+    } catch {
+      throw new Error(
+        `Cannot reach local Claim Checker server at ${base}. Start it with: claim-checker-server`
+      );
     }
 
+    if (!response.ok || !response.body) {
+      const errBody = await response.json().catch(() => ({}));
+      throw new Error(errBody?.error || `Server error (${response.status})`);
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let sseBuffer = "";
+    let finalResult = null;
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (value) {
+        sseBuffer += decoder.decode(value, { stream: !done });
+      }
+      if (done) {
+        sseBuffer += decoder.decode();
+      }
+
+      const frames = sseBuffer.split("\n\n");
+      sseBuffer = done ? "" : frames.pop() || "";
+
+      for (const frame of frames) {
+        if (!frame.trim()) continue;
+        const dataLine = frame
+          .split("\n")
+          .find((line) => line.startsWith("data: "));
+        if (!dataLine) continue;
+
+        const event = JSON.parse(dataLine.slice(6));
+        if (event.type === "status") {
+          loadingTitle.textContent = event.message || "Generating analysis...";
+        } else if (event.type === "chunk") {
+          loadingTitle.textContent = "Receiving fact-check analysis...";
+        } else if (event.type === "error") {
+          throw new Error(event.error || "Streaming fact-check failed.");
+        } else if (event.type === "done") {
+          finalResult = event.result;
+          break;
+        }
+      }
+
+      if (finalResult || done) {
+        if (finalResult) {
+          reader.cancel().catch(() => {});
+        }
+        break;
+      }
+    }
+
+    if (!finalResult) {
+      throw new Error("Stream ended before a final fact-check result was received.");
+    }
+
+    setLoading(false);
+
     await chrome.storage.local.set({
-      [`lastResult:${activeTab.url}`]: response.result,
+      [`lastResult:${activeTab.url}`]: finalResult,
     });
 
-    renderResults(response.result);
+    await renderResults(finalResult, { animate: true });
   } catch (err) {
     showError(err.message || "An unexpected error occurred.");
   } finally {

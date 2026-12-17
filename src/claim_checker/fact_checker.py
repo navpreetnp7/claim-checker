@@ -6,7 +6,7 @@ import json
 import logging
 import time
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Iterator
 
 from google import genai
 from google.genai import types
@@ -288,3 +288,86 @@ def fact_check_page(
         "pageUrl": page_url,
         "pageTitle": page_title,
     }
+
+
+def fact_check_page_stream(
+    page_text: str,
+    page_title: str = "",
+    page_url: str = "",
+    model: str = MODEL_ID,
+) -> Iterator[dict[str, Any]]:
+    """Stream fact-check chunks from free-tier models, then yield the final parsed result."""
+    if not page_text or not page_text.strip():
+        raise ValueError("page_text cannot be empty.")
+
+    logger.info(
+        "Starting streaming fact-check for '%s' (%s), text length=%d chars.",
+        page_title or "Unknown",
+        page_url or "Unknown",
+        len(page_text),
+    )
+    client = _create_client()
+    prompt = build_fact_check_prompt(page_title, page_url, page_text)
+    candidates = get_available_text_models(client, primary_model=model)
+    total = len(candidates)
+    logger.info("Streaming model fallback order (%d models): %s", total, ", ".join(candidates))
+
+    last_error: Exception | None = None
+    for idx, candidate in enumerate(candidates, start=1):
+        started = time.monotonic()
+        emitted_any = False
+        chunks: list[str] = []
+        logger.info("[%d/%d] Starting generate_content_stream with model '%s'...", idx, total, candidate)
+        yield {"type": "status", "model": candidate, "message": f"Generating with {candidate}..."}
+
+        try:
+            stream = client.models.generate_content_stream(
+                model=candidate,
+                contents=prompt,
+                config=types.GenerateContentConfig(temperature=0.2),
+            )
+            for chunk in stream:
+                text = getattr(chunk, "text", None) or ""
+                if text:
+                    emitted_any = True
+                    chunks.append(text)
+                    yield {"type": "chunk", "model": candidate, "text": text}
+
+            raw_text = "".join(chunks).strip()
+            if not raw_text:
+                raise RuntimeError("Gemini returned an empty response.")
+
+            elapsed = time.monotonic() - started
+            logger.info("[%d/%d] Streaming model '%s' completed in %.2fs.", idx, total, candidate, elapsed)
+            parsed = parse_json_response(raw_text)
+            result = {
+                **parsed,
+                "model": candidate,
+                "groundingSources": [],
+                "searchQueries": [],
+                "checkedAt": datetime.now(timezone.utc).isoformat(),
+                "pageUrl": page_url,
+                "pageTitle": page_title,
+            }
+            yield {"type": "done", "result": result}
+            return
+        except Exception as exc:
+            elapsed = time.monotonic() - started
+            logger.warning(
+                "[%d/%d] Streaming model '%s' failed after %.2fs (%s: %s).",
+                idx,
+                total,
+                candidate,
+                elapsed,
+                type(exc).__name__,
+                exc,
+            )
+            last_error = exc
+            if emitted_any:
+                # Reset partial output in UI if a stream broke mid-way before retrying next model
+                yield {"type": "reset"}
+            continue
+
+    raise RuntimeError(
+        f"All available free text models failed. Last error: {last_error}"
+    ) from last_error

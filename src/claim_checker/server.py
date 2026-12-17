@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 from claim_checker.config import DEFAULT_HOST, DEFAULT_PORT, MODEL_ID, get_api_key
-from claim_checker.fact_checker import fact_check_page
+from claim_checker.fact_checker import fact_check_page, fact_check_page_stream
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +30,22 @@ class FactCheckHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _send_sse_headers(self) -> None:
+        self.close_connection = True
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.end_headers()
+
+    def _send_sse_event(self, payload: dict[str, Any]) -> None:
+        line = f"data: {json.dumps(payload)}\n\n".encode("utf-8")
+        self.wfile.write(line)
+        self.wfile.flush()
+
     def do_OPTIONS(self) -> None:
         self._send_json(204, {})
 
@@ -40,13 +56,13 @@ class FactCheckHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"error": "Not found"})
 
     def do_POST(self) -> None:
-        if self.path != "/api/fact-check":
+        if self.path not in ("/api/fact-check", "/api/fact-check/stream"):
             self._send_json(404, {"error": "Not found"})
             return
 
         try:
             content_length = int(self.headers.get("Content-Length", "0"))
-            logger.info("POST /api/fact-check received (%d bytes).", content_length)
+            logger.info("POST %s received (%d bytes).", self.path, content_length)
             raw_body = self.rfile.read(content_length)
             data = json.loads(raw_body.decode("utf-8"))
         except Exception as exc:
@@ -61,6 +77,26 @@ class FactCheckHandler(BaseHTTPRequestHandler):
         if not page_text:
             logger.warning("Rejected request: missing pageText.")
             self._send_json(400, {"error": "Missing required field: pageText."})
+            return
+
+        if self.path == "/api/fact-check/stream":
+            self._send_sse_headers()
+            started = time.monotonic()
+            try:
+                for event in fact_check_page_stream(
+                    page_text=page_text,
+                    page_title=page_title,
+                    page_url=page_url,
+                ):
+                    self._send_sse_event(event)
+                logger.info("Streaming fact-check finished in %.2fs.", time.monotonic() - started)
+            except Exception as exc:
+                elapsed = time.monotonic() - started
+                logger.error("Streaming fact-check failed after %.2fs: %s", elapsed, exc)
+                try:
+                    self._send_sse_event({"type": "error", "error": str(exc)})
+                except Exception:
+                    pass
             return
 
         started = time.monotonic()

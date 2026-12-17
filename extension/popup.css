@@ -456,6 +456,19 @@ body {
   text-decoration: underline;
 }
 
+.stream-cursor::after {
+  content: "▍";
+  color: var(--accent);
+  margin-left: 2px;
+  animation: blink 0.8s steps(2, start) infinite;
+}
+
+@keyframes blink {
+  to {
+    visibility: hidden;
+  }
+}
+
 .hidden {
   display: none !important;
 }

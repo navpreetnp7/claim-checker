@@ -9,6 +9,7 @@ from claim_checker.fact_checker import (
     build_fact_check_prompt,
     extract_grounding_metadata,
     fact_check_page,
+    fact_check_page_stream,
     generate_response,
     get_available_text_models,
     parse_json_response,
@@ -203,6 +204,38 @@ class FactCheckerTests(unittest.TestCase):
         self.assertFalse(getattr(seen_configs[0], "tools", None))
         self.assertEqual(result["model"], "gemini-3.5-flash-lite")
         self.assertEqual(result["overall_score"], 8.0)
+
+    def test_fact_check_page_stream_falls_back_and_emits_chunks_then_done(self) -> None:
+        def fake_generate_content_stream(*, model: str, contents: str, config: object = None, **kwargs: object):
+            if model == "gemini-3.5-flash-lite":
+                exc = RuntimeError("429 RESOURCE_EXHAUSTED")
+                setattr(exc, "code", 429)
+                raise exc
+            return iter(
+                [
+                    SimpleNamespace(text='{"overall_score": 8.5, '),
+                    SimpleNamespace(text='"summary": "Streamed OK", "claims": []}'),
+                ]
+            )
+
+        fake_client = SimpleNamespace(
+            models=SimpleNamespace(
+                list=lambda: [
+                    SimpleNamespace(name="models/gemini-3.5-flash-lite", supported_actions=["generateContent"]),
+                    SimpleNamespace(name="models/gemini-3.6-flash", supported_actions=["generateContent"]),
+                ],
+                generate_content_stream=fake_generate_content_stream,
+            )
+        )
+
+        with patch("claim_checker.fact_checker._create_client", return_value=fake_client):
+            events = list(fact_check_page_stream("Earth orbits the Sun.", page_title="Space", page_url="https://example.com"))
+
+        event_types = [e["type"] for e in events]
+        self.assertEqual(event_types, ["status", "status", "chunk", "chunk", "done"])
+        done_event = events[-1]
+        self.assertEqual(done_event["result"]["model"], "gemini-3.6-flash")
+        self.assertEqual(done_event["result"]["summary"], "Streamed OK")
 
 
 if __name__ == "__main__":
