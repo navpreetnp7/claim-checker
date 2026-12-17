@@ -6,14 +6,48 @@ import json
 import logging
 import time
 from datetime import datetime, timezone
-from typing import Any, Iterator
+from typing import Any, Iterator, Literal
 
 from google import genai
 from google.genai import types
+from pydantic import BaseModel, Field, ValidationError
 
 from claim_checker.config import FREE_TEXT_MODELS, MODEL_ID, get_api_key
 
 logger = logging.getLogger(__name__)
+
+
+class Citation(BaseModel):
+    """Source citation supporting a fact-check claim."""
+
+    title: str = Field(min_length=1)
+    url: str = Field(min_length=1)
+
+
+class ClaimCheck(BaseModel):
+    """Fact-check evaluation for a single extracted claim."""
+
+    claim: str = Field(min_length=1)
+    needs_verification: str = Field(min_length=1)
+    verdict: Literal[
+        "Supported",
+        "Mostly Accurate",
+        "Partially True",
+        "Misleading",
+        "False",
+        "Unverified",
+    ]
+    score: float = Field(ge=0, le=10)
+    evidence_comparison: str = Field(min_length=1)
+    citations: list[Citation] = Field(default_factory=list)
+
+
+class FactCheckResponse(BaseModel):
+    """Top-level schema for webpage fact-check responses."""
+
+    overall_score: float = Field(ge=0, le=10)
+    summary: str = Field(min_length=1)
+    claims: list[ClaimCheck] = Field(default_factory=list)
 
 _FREE_TEXT_MODEL_ALLOW_MARKERS = ("flash", "gemma")
 _NON_TEXT_MODEL_MARKERS = ("image", "nano-banana", "embedding", "deep-research")
@@ -238,6 +272,38 @@ def extract_grounding_metadata(response: Any) -> tuple[list[dict[str, str]], lis
     return sources, queries
 
 
+def validate_fact_check_response(raw_text: str) -> dict[str, Any]:
+    """Parse raw model output as JSON and validate it against FactCheckResponse."""
+    parsed = parse_json_response(raw_text)
+    validated = FactCheckResponse.model_validate(parsed)
+    return validated.model_dump()
+
+
+def _build_validation_retry_prompt(
+    original_prompt: str,
+    invalid_output: str,
+    validation_error: Exception,
+) -> str:
+    """Build a retry prompt containing the validation error so the model can self-correct."""
+    snippet = invalid_output[:2000]
+    return (
+        f"{original_prompt}\n\n"
+        "IMPORTANT: Your previous response failed JSON schema validation.\n"
+        f"Validation error:\n{validation_error}\n\n"
+        f"Previous invalid response:\n{snippet}\n\n"
+        "Return ONLY valid JSON that strictly matches the required schema."
+    )
+
+
+def _fact_check_config() -> types.GenerateContentConfig:
+    """Return the structured JSON generation config for fact-checking."""
+    return types.GenerateContentConfig(
+        temperature=0.2,
+        response_mime_type="application/json",
+        response_schema=FactCheckResponse,
+    )
+
+
 def fact_check_page(
     page_text: str,
     page_title: str = "",
@@ -257,13 +323,14 @@ def fact_check_page(
     client = _create_client()
     logger.info("Building fact-check prompt...")
     prompt = build_fact_check_prompt(page_title, page_url, page_text)
+    config = _fact_check_config()
 
     logger.info("Sending fact-check request to free text model...")
     response, used_model = _generate_with_model_fallback(
         client=client,
         contents=prompt,
         model=model,
-        config=types.GenerateContentConfig(temperature=0.2),
+        config=config,
     )
 
     raw_text = (response.text or "").strip()
@@ -271,8 +338,30 @@ def fact_check_page(
         logger.error("Model '%s' returned an empty response.", used_model)
         raise RuntimeError("Gemini returned an empty response.")
 
-    logger.info("Parsing JSON response (%d chars) from '%s'...", len(raw_text), used_model)
-    parsed = parse_json_response(raw_text)
+    logger.info("Validating JSON schema (%d chars) from '%s'...", len(raw_text), used_model)
+    try:
+        parsed = validate_fact_check_response(raw_text)
+    except (ValueError, ValidationError) as val_err:
+        logger.warning(
+            "Schema validation failed for '%s' (%s). Retrying once with error feedback...",
+            used_model,
+            val_err,
+        )
+        retry_prompt = _build_validation_retry_prompt(prompt, raw_text, val_err)
+        response, used_model = _generate_with_model_fallback(
+            client=client,
+            contents=retry_prompt,
+            model=used_model,
+            config=config,
+        )
+        retry_raw_text = (response.text or "").strip()
+        if not retry_raw_text:
+            raise RuntimeError("Gemini returned an empty response on validation retry.")
+        try:
+            parsed = validate_fact_check_response(retry_raw_text)
+        except (ValueError, ValidationError) as retry_err:
+            raise ValueError(f"Schema validation failed after retry: {retry_err}") from retry_err
+
     logger.info(
         "Fact-check complete using '%s': %d claim(s).",
         used_model,
@@ -290,48 +379,35 @@ def fact_check_page(
     }
 
 
-def fact_check_page_stream(
-    page_text: str,
-    page_title: str = "",
-    page_url: str = "",
-    model: str = MODEL_ID,
-) -> Iterator[dict[str, Any]]:
-    """Stream fact-check chunks from free-tier models, then yield the final parsed result."""
-    if not page_text or not page_text.strip():
-        raise ValueError("page_text cannot be empty.")
-
-    logger.info(
-        "Starting streaming fact-check for '%s' (%s), text length=%d chars.",
-        page_title or "Unknown",
-        page_url or "Unknown",
-        len(page_text),
-    )
-    client = _create_client()
-    prompt = build_fact_check_prompt(page_title, page_url, page_text)
-    candidates = get_available_text_models(client, primary_model=model)
+def _stream_single_attempt(
+    client: genai.Client,
+    prompt: str,
+    candidates: list[str],
+    config: types.GenerateContentConfig,
+) -> Iterator[tuple[dict[str, Any], str | None, str | None]]:
+    """Stream chunks from the first succeeding model, yielding (event, raw_text, used_model)."""
     total = len(candidates)
-    logger.info("Streaming model fallback order (%d models): %s", total, ", ".join(candidates))
-
     last_error: Exception | None = None
+
     for idx, candidate in enumerate(candidates, start=1):
         started = time.monotonic()
         emitted_any = False
         chunks: list[str] = []
         logger.info("[%d/%d] Starting generate_content_stream with model '%s'...", idx, total, candidate)
-        yield {"type": "status", "model": candidate, "message": f"Generating with {candidate}..."}
+        yield ({"type": "status", "model": candidate, "message": f"Generating with {candidate}..."}, None, None)
 
         try:
             stream = client.models.generate_content_stream(
                 model=candidate,
                 contents=prompt,
-                config=types.GenerateContentConfig(temperature=0.2),
+                config=config,
             )
             for chunk in stream:
                 text = getattr(chunk, "text", None) or ""
                 if text:
                     emitted_any = True
                     chunks.append(text)
-                    yield {"type": "chunk", "model": candidate, "text": text}
+                    yield ({"type": "chunk", "model": candidate, "text": text}, None, None)
 
             raw_text = "".join(chunks).strip()
             if not raw_text:
@@ -339,17 +415,7 @@ def fact_check_page_stream(
 
             elapsed = time.monotonic() - started
             logger.info("[%d/%d] Streaming model '%s' completed in %.2fs.", idx, total, candidate, elapsed)
-            parsed = parse_json_response(raw_text)
-            result = {
-                **parsed,
-                "model": candidate,
-                "groundingSources": [],
-                "searchQueries": [],
-                "checkedAt": datetime.now(timezone.utc).isoformat(),
-                "pageUrl": page_url,
-                "pageTitle": page_title,
-            }
-            yield {"type": "done", "result": result}
+            yield ({"type": "_complete"}, raw_text, candidate)
             return
         except Exception as exc:
             elapsed = time.monotonic() - started
@@ -364,10 +430,80 @@ def fact_check_page_stream(
             )
             last_error = exc
             if emitted_any:
-                # Reset partial output in UI if a stream broke mid-way before retrying next model
-                yield {"type": "reset"}
+                yield ({"type": "reset"}, None, None)
             continue
 
     raise RuntimeError(
         f"All available free text models failed. Last error: {last_error}"
     ) from last_error
+
+
+def fact_check_page_stream(
+    page_text: str,
+    page_title: str = "",
+    page_url: str = "",
+    model: str = MODEL_ID,
+) -> Iterator[dict[str, Any]]:
+    """Stream fact-check chunks from free-tier models, validate schema, and retry once on failure."""
+    if not page_text or not page_text.strip():
+        raise ValueError("page_text cannot be empty.")
+
+    logger.info(
+        "Starting streaming fact-check for '%s' (%s), text length=%d chars.",
+        page_title or "Unknown",
+        page_url or "Unknown",
+        len(page_text),
+    )
+    client = _create_client()
+    prompt = build_fact_check_prompt(page_title, page_url, page_text)
+    config = _fact_check_config()
+    candidates = get_available_text_models(client, primary_model=model)
+    logger.info("Streaming model fallback order (%d models): %s", len(candidates), ", ".join(candidates))
+
+    raw_text = ""
+    used_model = model
+    for event, completed_text, completed_model in _stream_single_attempt(client, prompt, candidates, config):
+        if event.get("type") == "_complete":
+            raw_text = completed_text or ""
+            used_model = completed_model or model
+        else:
+            yield event
+
+    try:
+        parsed = validate_fact_check_response(raw_text)
+    except (ValueError, ValidationError) as val_err:
+        logger.warning(
+            "Streaming schema validation failed for '%s' (%s). Retrying once with error feedback...",
+            used_model,
+            val_err,
+        )
+        yield {"type": "reset"}
+        yield {"type": "status", "model": used_model, "message": f"Validation failed, retrying {used_model}..."}
+
+        retry_prompt = _build_validation_retry_prompt(prompt, raw_text, val_err)
+        retry_candidates = [used_model] + [c for c in candidates if c != used_model]
+        retry_raw_text = ""
+        for event, completed_text, completed_model in _stream_single_attempt(
+            client, retry_prompt, retry_candidates, config
+        ):
+            if event.get("type") == "_complete":
+                retry_raw_text = completed_text or ""
+                used_model = completed_model or used_model
+            else:
+                yield event
+
+        try:
+            parsed = validate_fact_check_response(retry_raw_text)
+        except (ValueError, ValidationError) as retry_err:
+            raise ValueError(f"Schema validation failed after retry: {retry_err}") from retry_err
+
+    result = {
+        **parsed,
+        "model": used_model,
+        "groundingSources": [],
+        "searchQueries": [],
+        "checkedAt": datetime.now(timezone.utc).isoformat(),
+        "pageUrl": page_url,
+        "pageTitle": page_title,
+    }
+    yield {"type": "done", "result": result}

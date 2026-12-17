@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 from claim_checker.config import FREE_TEXT_MODELS
 from claim_checker.fact_checker import (
+    FactCheckResponse,
     build_fact_check_prompt,
     extract_grounding_metadata,
     fact_check_page,
@@ -13,6 +14,7 @@ from claim_checker.fact_checker import (
     generate_response,
     get_available_text_models,
     parse_json_response,
+    validate_fact_check_response,
 )
 
 
@@ -178,7 +180,7 @@ class FactCheckerTests(unittest.TestCase):
         self.assertEqual(result["groundingSources"], [])
         self.assertEqual(result["overall_score"], 9.0)
 
-    def test_fact_check_page_does_not_pass_google_search_tool(self) -> None:
+    def test_fact_check_page_passes_json_schema_config(self) -> None:
         seen_configs: list[object] = []
 
         def fake_generate_content(*, model: str, contents: str, config: object = None, **kwargs: object) -> SimpleNamespace:
@@ -202,8 +204,100 @@ class FactCheckerTests(unittest.TestCase):
 
         self.assertEqual(len(seen_configs), 1)
         self.assertFalse(getattr(seen_configs[0], "tools", None))
+        self.assertEqual(getattr(seen_configs[0], "response_mime_type", None), "application/json")
+        self.assertIs(getattr(seen_configs[0], "response_schema", None), FactCheckResponse)
         self.assertEqual(result["model"], "gemini-3.5-flash-lite")
         self.assertEqual(result["overall_score"], 8.0)
+
+    def test_validate_fact_check_response_rejects_invalid_schema(self) -> None:
+        with self.assertRaises(Exception):
+            validate_fact_check_response('{"overall_score": 15, "summary": "Too high", "claims": []}')
+
+        with self.assertRaises(Exception):
+            validate_fact_check_response(
+                '{"overall_score": 7, "summary": "Ok", "claims": [{"claim": "X", "needs_verification": "Y", "verdict": "BadLabel", "score": 5, "evidence_comparison": "Z"}]}'
+            )
+
+    def test_fact_check_page_retries_once_with_validation_error(self) -> None:
+        prompts: list[str] = []
+
+        def fake_generate_content(*, model: str, contents: str, config: object = None, **kwargs: object) -> SimpleNamespace:
+            prompts.append(contents)
+            if len(prompts) == 1:
+                return SimpleNamespace(text='{"overall_score": 99, "claims": []}', candidates=[])
+            return SimpleNamespace(
+                text='{"overall_score": 8.5, "summary": "Fixed summary", "claims": []}',
+                candidates=[],
+            )
+
+        fake_client = SimpleNamespace(
+            models=SimpleNamespace(
+                list=lambda: [
+                    SimpleNamespace(name="models/gemini-3.5-flash-lite", supported_actions=["generateContent"]),
+                ],
+                generate_content=fake_generate_content,
+            )
+        )
+
+        with patch("claim_checker.fact_checker._create_client", return_value=fake_client):
+            result = fact_check_page("Earth orbits the Sun.", page_title="Space", page_url="https://example.com")
+
+        self.assertEqual(len(prompts), 2)
+        self.assertIn("Validation error:", prompts[1])
+        self.assertIn("overall_score", prompts[1])
+        self.assertEqual(result["summary"], "Fixed summary")
+        self.assertEqual(result["overall_score"], 8.5)
+
+    def test_fact_check_page_raises_if_validation_fails_twice(self) -> None:
+        calls = 0
+
+        def fake_generate_content(*, model: str, contents: str, config: object = None, **kwargs: object) -> SimpleNamespace:
+            nonlocal calls
+            calls += 1
+            return SimpleNamespace(text='{"overall_score": 99, "claims": []}', candidates=[])
+
+        fake_client = SimpleNamespace(
+            models=SimpleNamespace(
+                list=lambda: [
+                    SimpleNamespace(name="models/gemini-3.5-flash-lite", supported_actions=["generateContent"]),
+                ],
+                generate_content=fake_generate_content,
+            )
+        )
+
+        with patch("claim_checker.fact_checker._create_client", return_value=fake_client):
+            with self.assertRaises(ValueError) as ctx:
+                fact_check_page("Earth orbits the Sun.", page_title="Space", page_url="https://example.com")
+
+        self.assertEqual(calls, 2)
+        self.assertIn("Schema validation failed after retry", str(ctx.exception))
+
+    def test_fact_check_page_stream_retries_once_on_validation_failure(self) -> None:
+        prompts: list[str] = []
+
+        def fake_generate_content_stream(*, model: str, contents: str, config: object = None, **kwargs: object):
+            prompts.append(contents)
+            if len(prompts) == 1:
+                return iter([SimpleNamespace(text='{"overall_score": 50, "claims": []}')])
+            return iter([SimpleNamespace(text='{"overall_score": 8.0, "summary": "Valid stream", "claims": []}')])
+
+        fake_client = SimpleNamespace(
+            models=SimpleNamespace(
+                list=lambda: [
+                    SimpleNamespace(name="models/gemini-3.5-flash-lite", supported_actions=["generateContent"]),
+                ],
+                generate_content_stream=fake_generate_content_stream,
+            )
+        )
+
+        with patch("claim_checker.fact_checker._create_client", return_value=fake_client):
+            events = list(fact_check_page_stream("Earth orbits the Sun.", page_title="Space", page_url="https://example.com"))
+
+        self.assertEqual(len(prompts), 2)
+        self.assertIn("Validation error:", prompts[1])
+        self.assertIn("reset", [e["type"] for e in events])
+        self.assertEqual(events[-1]["type"], "done")
+        self.assertEqual(events[-1]["result"]["summary"], "Valid stream")
 
     def test_fact_check_page_stream_falls_back_and_emits_chunks_then_done(self) -> None:
         def fake_generate_content_stream(*, model: str, contents: str, config: object = None, **kwargs: object):
