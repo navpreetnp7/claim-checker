@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "claim-checker"
+version = "0.1.0"
+description = "Webpage fact-checker powered by Gemini 3.5 Flash-Lite with Google Search grounding and a Chrome extension."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "google-genai>=3.0.0",
+  "python-dotenv>=1.0.0",
+]
+
+[project.scripts]
+claim-checker = "claim_checker.cli:main"
+claim-checker-server = "claim_checker.server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

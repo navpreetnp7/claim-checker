@@ -1,0 +1,331 @@
+const DEFAULT_BACKEND_URL = "http://127.0.0.1:8765";
+const MAX_PAGE_CHARS = 28000;
+
+const toggleSettingsBtn = document.getElementById("toggleSettingsBtn");
+const settingsPanel = document.getElementById("settingsPanel");
+const backendUrlInput = document.getElementById("backendUrlInput");
+const saveUrlBtn = document.getElementById("saveUrlBtn");
+const urlStatus = document.getElementById("urlStatus");
+const serverStatusBadge = document.getElementById("serverStatusBadge");
+
+const pageTitleEl = document.getElementById("pageTitle");
+const scanBtn = document.getElementById("scanBtn");
+const loadingState = document.getElementById("loadingState");
+const loadingTitle = document.getElementById("loadingTitle");
+const errorState = document.getElementById("errorState");
+
+const resultsContainer = document.getElementById("resultsContainer");
+const overallScoreBadge = document.getElementById("overallScoreBadge");
+const overallScoreValue = document.getElementById("overallScoreValue");
+const overallSummary = document.getElementById("overallSummary");
+const claimsCount = document.getElementById("claimsCount");
+const claimsList = document.getElementById("claimsList");
+const groundingSection = document.getElementById("groundingSection");
+const groundingList = document.getElementById("groundingList");
+
+let activeTab = null;
+
+function getScoreClass(score) {
+  const num = Number(score);
+  if (Number.isNaN(num)) return "score-mid";
+  if (num >= 7.5) return "score-high";
+  if (num >= 4.5) return "score-mid";
+  return "score-low";
+}
+
+function showError(message) {
+  errorState.textContent = message;
+  errorState.classList.remove("hidden");
+}
+
+function clearError() {
+  errorState.textContent = "";
+  errorState.classList.add("hidden");
+}
+
+function setLoading(isLoading, titleText = "Scanning webpage text...") {
+  loadingTitle.textContent = titleText;
+  loadingState.classList.toggle("hidden", !isLoading);
+  scanBtn.disabled = isLoading;
+}
+
+function createDetailParagraph(label, value) {
+  const p = document.createElement("p");
+  p.className = "claim-detail";
+  const strong = document.createElement("strong");
+  strong.textContent = `${label}: `;
+  p.appendChild(strong);
+  p.appendChild(document.createTextNode(value || "N/A"));
+  return p;
+}
+
+function isSafeHttpUrl(url) {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+async function refreshServerStatus(backendUrl) {
+  serverStatusBadge.className = "server-badge server-checking";
+  serverStatusBadge.textContent = "Checking...";
+
+  const res = await chrome.runtime.sendMessage({
+    type: "CHECK_HEALTH",
+    backendUrl,
+  });
+
+  if (res?.ok) {
+    serverStatusBadge.className = "server-badge server-online";
+    serverStatusBadge.textContent = ".env Connected";
+  } else {
+    serverStatusBadge.className = "server-badge server-offline";
+    serverStatusBadge.textContent = "Server Offline";
+  }
+}
+
+function renderResults(result) {
+  resultsContainer.classList.remove("hidden");
+
+  const overallNum = Number(result.overall_score);
+  overallScoreValue.textContent = Number.isNaN(overallNum)
+    ? "--"
+    : Number.isInteger(overallNum)
+      ? String(overallNum)
+      : overallNum.toFixed(1);
+
+  overallScoreBadge.className = `overall-score ${getScoreClass(overallNum)}`;
+  overallSummary.textContent =
+    result.summary || "Completed fact-check of the webpage.";
+
+  const claims = Array.isArray(result.claims) ? result.claims : [];
+  claimsCount.textContent = String(claims.length);
+  claimsList.innerHTML = "";
+
+  if (claims.length === 0) {
+    const emptyCard = document.createElement("div");
+    emptyCard.className = "card";
+    emptyCard.textContent =
+      "No specific verifiable factual claims were detected on this page.";
+    claimsList.appendChild(emptyCard);
+  } else {
+    for (const item of claims) {
+      const card = document.createElement("article");
+      card.className = "claim-card";
+
+      const topRow = document.createElement("div");
+      topRow.className = "claim-top";
+
+      const verdictBadge = document.createElement("span");
+      const scoreClass = getScoreClass(item.score);
+      verdictBadge.className = `verdict-badge ${scoreClass}`;
+      verdictBadge.textContent = item.verdict || "Unverified";
+
+      const scorePill = document.createElement("span");
+      scorePill.className = `claim-score-pill ${scoreClass}`;
+      const scoreText =
+        item.score !== undefined && item.score !== null ? `${item.score}/10` : "--/10";
+      scorePill.textContent = scoreText;
+
+      topRow.appendChild(verdictBadge);
+      topRow.appendChild(scorePill);
+      card.appendChild(topRow);
+
+      const claimEl = document.createElement("p");
+      claimEl.className = "claim-text";
+      claimEl.textContent = item.claim || "";
+      card.appendChild(claimEl);
+
+      card.appendChild(
+        createDetailParagraph("Needs verification", item.needs_verification)
+      );
+      card.appendChild(
+        createDetailParagraph("Evidence", item.evidence_comparison)
+      );
+
+      const citations = Array.isArray(item.citations) ? item.citations : [];
+      const validCitations = citations.filter((c) => c?.url && isSafeHttpUrl(c.url));
+      if (validCitations.length > 0) {
+        const citationsRow = document.createElement("div");
+        citationsRow.className = "citations";
+        for (const cite of validCitations) {
+          const link = document.createElement("a");
+          link.className = "citation-link";
+          link.href = cite.url;
+          link.target = "_blank";
+          link.rel = "noopener noreferrer";
+          link.textContent = cite.title || cite.url;
+          link.title = cite.url;
+          citationsRow.appendChild(link);
+        }
+        card.appendChild(citationsRow);
+      }
+
+      claimsList.appendChild(card);
+    }
+  }
+
+  const groundingSources = Array.isArray(result.groundingSources)
+    ? result.groundingSources.filter((s) => s?.url && isSafeHttpUrl(s.url))
+    : [];
+
+  groundingList.innerHTML = "";
+  if (groundingSources.length > 0) {
+    groundingSection.classList.remove("hidden");
+    for (const src of groundingSources) {
+      const li = document.createElement("li");
+      const a = document.createElement("a");
+      a.href = src.url;
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      a.textContent = src.title || src.url;
+      li.appendChild(a);
+      groundingList.appendChild(li);
+    }
+  } else {
+    groundingSection.classList.add("hidden");
+  }
+}
+
+function extractPageTextInTab() {
+  const removeSelector = [
+    "script",
+    "style",
+    "noscript",
+    "svg",
+    "iframe",
+    "nav",
+    "header",
+    "footer",
+    "aside",
+    "[role='navigation']",
+    "[role='banner']",
+    "[role='contentinfo']",
+    "[aria-hidden='true']",
+    "[hidden]",
+  ].join(", ");
+
+  const cleanElementText = (el) => {
+    const clone = el.cloneNode(true);
+    clone.querySelectorAll(removeSelector).forEach((node) => node.remove());
+    const raw = clone.innerText || clone.textContent || "";
+    return raw.replace(/\s+/g, " ").trim();
+  };
+
+  // Prefer the main article/content container so navigation menus don't crowd out the article
+  const contentCandidates = Array.from(
+    document.querySelectorAll("article, main, [role='main']")
+  );
+  let bestText = "";
+  for (const candidate of contentCandidates) {
+    const text = cleanElementText(candidate);
+    if (text.length > bestText.length) {
+      bestText = text;
+    }
+  }
+
+  if (bestText.length >= 200) {
+    const headline = (document.querySelector("h1")?.innerText || "").trim();
+    if (headline && !bestText.includes(headline)) {
+      return `${headline}\n\n${bestText}`;
+    }
+    return bestText;
+  }
+
+  return cleanElementText(document.body);
+}
+
+async function init() {
+  const [{ backendUrl }, tabs] = await Promise.all([
+    chrome.storage.local.get(["backendUrl"]),
+    chrome.tabs.query({ active: true, currentWindow: true }),
+  ]);
+
+  const effectiveUrl = backendUrl || DEFAULT_BACKEND_URL;
+  backendUrlInput.value = effectiveUrl;
+  refreshServerStatus(effectiveUrl);
+
+  activeTab = tabs[0] || null;
+  pageTitleEl.textContent = activeTab?.title || activeTab?.url || "Unknown page";
+
+  if (activeTab?.url) {
+    const cacheKey = `lastResult:${activeTab.url}`;
+    const cached = await chrome.storage.local.get([cacheKey]);
+    if (cached[cacheKey]) {
+      renderResults(cached[cacheKey]);
+    }
+  }
+}
+
+toggleSettingsBtn.addEventListener("click", () => {
+  settingsPanel.classList.toggle("hidden");
+});
+
+saveUrlBtn.addEventListener("click", async () => {
+  const url = backendUrlInput.value.trim() || DEFAULT_BACKEND_URL;
+  await chrome.storage.local.set({ backendUrl: url });
+  urlStatus.textContent = "Server URL saved.";
+  await refreshServerStatus(url);
+  setTimeout(() => settingsPanel.classList.add("hidden"), 600);
+});
+
+scanBtn.addEventListener("click", async () => {
+  clearError();
+
+  const { backendUrl } = await chrome.storage.local.get(["backendUrl"]);
+  const effectiveUrl = backendUrl || DEFAULT_BACKEND_URL;
+
+  if (!activeTab?.id || !activeTab.url || !isSafeHttpUrl(activeTab.url)) {
+    showError(
+      "Cannot scan this page. Open a standard http:// or https:// webpage."
+    );
+    return;
+  }
+
+  setLoading(true, "Scanning webpage text...");
+  resultsContainer.classList.add("hidden");
+
+  try {
+    const injectionResults = await chrome.scripting.executeScript({
+      target: { tabId: activeTab.id },
+      func: extractPageTextInTab,
+    });
+
+    const fullText = injectionResults?.[0]?.result || "";
+    if (!fullText || fullText.length < 30) {
+      throw new Error("Not enough readable text found on this webpage.");
+    }
+
+    const pageText = fullText.slice(0, MAX_PAGE_CHARS);
+    setLoading(true, "Fact-checking claims via .env backend...");
+
+    const response = await chrome.runtime.sendMessage({
+      type: "FACT_CHECK_PAGE",
+      payload: {
+        backendUrl: effectiveUrl,
+        pageTitle: activeTab.title || "",
+        pageUrl: activeTab.url || "",
+        pageText,
+      },
+    });
+
+    if (!response?.ok) {
+      throw new Error(response?.error || "Fact-check request failed.");
+    }
+
+    await chrome.storage.local.set({
+      [`lastResult:${activeTab.url}`]: response.result,
+    });
+
+    renderResults(response.result);
+  } catch (err) {
+    showError(err.message || "An unexpected error occurred.");
+  } finally {
+    setLoading(false);
+    refreshServerStatus(effectiveUrl);
+  }
+});
+
+init();

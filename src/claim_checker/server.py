@@ -1,0 +1,123 @@
+"""Local HTTP server that reads .env and serves fact-check requests for the Chrome extension."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import sys
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+
+from claim_checker.config import DEFAULT_HOST, DEFAULT_PORT, MODEL_ID, get_api_key
+from claim_checker.fact_checker import fact_check_page
+
+logger = logging.getLogger(__name__)
+
+
+class FactCheckHandler(BaseHTTPRequestHandler):
+    """HTTP handler for /health and /api/fact-check endpoints."""
+
+    def _send_json(self, status_code: int, payload: dict[str, Any]) -> None:
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status_code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_OPTIONS(self) -> None:
+        self._send_json(204, {})
+
+    def do_GET(self) -> None:
+        if self.path == "/health":
+            self._send_json(200, {"status": "ok", "model": MODEL_ID})
+            return
+        self._send_json(404, {"error": "Not found"})
+
+    def do_POST(self) -> None:
+        if self.path != "/api/fact-check":
+            self._send_json(404, {"error": "Not found"})
+            return
+
+        try:
+            content_length = int(self.headers.get("Content-Length", "0"))
+            logger.info("POST /api/fact-check received (%d bytes).", content_length)
+            raw_body = self.rfile.read(content_length)
+            data = json.loads(raw_body.decode("utf-8"))
+        except Exception as exc:
+            logger.warning("Invalid JSON request body: %s", exc)
+            self._send_json(400, {"error": "Invalid JSON request body."})
+            return
+
+        page_text = (data.get("pageText") or "").strip()
+        page_title = (data.get("pageTitle") or "").strip()
+        page_url = (data.get("pageUrl") or "").strip()
+
+        if not page_text:
+            logger.warning("Rejected request: missing pageText.")
+            self._send_json(400, {"error": "Missing required field: pageText."})
+            return
+
+        started = time.monotonic()
+        try:
+            result = fact_check_page(
+                page_text=page_text,
+                page_title=page_title,
+                page_url=page_url,
+            )
+        except Exception as exc:
+            elapsed = time.monotonic() - started
+            logger.error("Fact-check failed after %.2fs: %s", elapsed, exc)
+            self._send_json(500, {"error": str(exc)})
+            return
+
+        elapsed = time.monotonic() - started
+        logger.info(
+            "Fact-check succeeded in %.2fs (model=%s, score=%s).",
+            elapsed,
+            result.get("model"),
+            result.get("overall_score"),
+        )
+        self._send_json(200, {"ok": True, "result": result})
+
+    def log_message(self, format: str, *args: Any) -> None:
+        # Clean concise server logs
+        print(f"[claim-checker] {self.address_string()} - {format % args}")
+
+
+def run_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> None:
+    """Validate .env key and start the local fact-check HTTP server."""
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        stream=sys.stdout,
+    )
+    get_api_key()
+    server = ThreadingHTTPServer((host, port), FactCheckHandler)
+    logger.info("Claim Checker server running at http://%s:%s (primary model: %s)", host, port, MODEL_ID)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nShutting down Claim Checker server...")
+    finally:
+        server.server_close()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Run the local Claim Checker backend server using .env."
+    )
+    parser.add_argument("--host", default=DEFAULT_HOST, help=f"Bind host (default: {DEFAULT_HOST})")
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"Bind port (default: {DEFAULT_PORT})")
+    args = parser.parse_args()
+    run_server(host=args.host, port=args.port)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

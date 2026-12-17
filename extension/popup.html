@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Claim Checker</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="header">
+      <div class="brand">
+        <img src="icons/icon48.png" alt="Claim Checker" class="logo" />
+        <div>
+          <h1>Claim Checker</h1>
+          <p class="subtitle">Gemini 3.5 Flash-Lite + Web Grounding</p>
+        </div>
+      </div>
+      <div class="header-actions">
+        <span id="serverStatusBadge" class="server-badge server-checking" title="Local .env backend status">
+          Checking...
+        </span>
+        <button id="toggleSettingsBtn" class="icon-btn" title="Backend Settings" aria-label="Settings">
+          &#9881;
+        </button>
+      </div>
+    </header>
+
+    <section id="settingsPanel" class="card settings-panel hidden">
+      <label for="backendUrlInput" class="label">Local Server URL (uses .env key)</label>
+      <div class="key-row">
+        <input
+          id="backendUrlInput"
+          type="text"
+          placeholder="http://127.0.0.1:8765"
+          autocomplete="off"
+        />
+        <button id="saveUrlBtn" class="btn btn-secondary">Save</button>
+      </div>
+      <p id="urlStatus" class="hint">Uses GEMINI_API_KEY from your local .env file.</p>
+    </section>
+
+    <section class="page-bar">
+      <div class="page-info">
+        <span class="page-label">Current Page</span>
+        <span id="pageTitle" class="page-title">Loading tab...</span>
+      </div>
+      <button id="scanBtn" class="btn btn-primary">
+        Scan &amp; Fact-Check Page
+      </button>
+    </section>
+
+    <section id="loadingState" class="status-box hidden">
+      <div class="spinner"></div>
+      <div>
+        <p id="loadingTitle" class="status-title">Scanning webpage text...</p>
+        <p class="status-sub">Identifying claims &amp; searching credible sources</p>
+      </div>
+    </section>
+
+    <section id="errorState" class="error-box hidden"></section>
+
+    <main id="resultsContainer" class="results hidden">
+      <div class="card overall-card">
+        <div class="overall-top">
+          <div>
+            <span class="section-eyebrow">Overall Page Score</span>
+            <p id="overallSummary" class="overall-summary"></p>
+          </div>
+          <div id="overallScoreBadge" class="overall-score">
+            <span id="overallScoreValue">--</span>
+            <span class="score-denom">/10</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="claims-header">
+        <h2>Checked Claims (<span id="claimsCount">0</span>)</h2>
+      </div>
+
+      <div id="claimsList" class="claims-list"></div>
+
+      <section id="groundingSection" class="card grounding-card hidden">
+        <h3>Credible Web Sources Grounded</h3>
+        <ul id="groundingList" class="grounding-list"></ul>
+      </section>
+    </main>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

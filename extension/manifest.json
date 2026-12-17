@@ -1,0 +1,32 @@
+{
+  "manifest_version": 3,
+  "name": "Claim Checker — AI Page Fact-Checker",
+  "version": "1.0.0",
+  "description": "Scan any webpage, identify factual claims, search credible sources with Gemini 3.5 Flash-Lite, and score claims out of 10 with citations.",
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "storage"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1:8765/*",
+    "http://localhost:8765/*"
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Claim Checker — Fact-Check This Page",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}
