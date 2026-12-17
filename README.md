@@ -8,6 +8,21 @@ AI-powered webpage fact-checker and prompt CLI built on **Gemini 3.5 Flash-Lite*
 - **Local `.env` Backend (`claim-checker-server`)**: Reads `GEMINI_API_KEY` from `.env` and serves `/health` and `/api/fact-check` locally so your API key stays on your machine and never needs to be pasted into the browser.
 - **Prompt CLI (`claim-checker`)**: Send prompts to `gemini-3.5-flash-lite` from command-line arguments, piped `stdin`, or interactive input.
 
+## Results
+
+19 scans across 5 sites, 2026-12-17 to 2026-12-17 (UTC).
+
+| End to end | Scans |        Success |     Valid JSON | p50 latency | p95 latency | Avg cost | Total cost |
+| ---------- | ----: | -------------: | -------------: | ----------: | ----------: | -------: | ---------: |
+| All scans  |    19 | 100.0% (19/19) | 100.0% (19/19) |       2.14s |       8.94s | $0.00155 |    $0.0295 |
+
+| Model (per API call)  | Calls |        Success |     Valid JSON | p50 latency | p95 latency | Avg cost | Total cost |
+| --------------------- | ----: | -------------: | -------------: | ----------: | ----------: | -------: | ---------: |
+| gemini-3.1-flash-lite |     9 |   100.0% (9/9) |   100.0% (9/9) |       2.77s |       8.72s | $0.00148 |    $0.0133 |
+| gemini-3.5-flash-lite |    10 | 100.0% (10/10) | 100.0% (10/10) |       1.70s |       1.81s | $0.00161 |    $0.0161 |
+
+Valid JSON means the response parsed and matched the schema (end to end: first response of each scan). Cost is estimated from token counts at paid-tier list prices; free-tier usage is not billed.
+
 ## Project Structure
 
 ```text
