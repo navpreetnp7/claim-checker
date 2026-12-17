@@ -13,6 +13,7 @@ from claim_checker.fact_checker import (
     fact_check_page_stream,
     generate_response,
     get_available_text_models,
+    get_top_models,
     parse_json_response,
     validate_fact_check_response,
 )
@@ -298,6 +299,21 @@ class FactCheckerTests(unittest.TestCase):
         self.assertIn("reset", [e["type"] for e in events])
         self.assertEqual(events[-1]["type"], "done")
         self.assertEqual(events[-1]["result"]["summary"], "Valid stream")
+
+    def test_get_top_models_returns_at_most_two_available_models(self) -> None:
+        fake_client = SimpleNamespace(
+            models=SimpleNamespace(
+                list=lambda: [
+                    SimpleNamespace(name="models/gemini-3.5-flash-lite", supported_actions=["generateContent"]),
+                    SimpleNamespace(name="models/gemini-3.1-flash-lite", supported_actions=["generateContent"]),
+                    SimpleNamespace(name="models/gemini-3.6-flash", supported_actions=["generateContent"]),
+                ]
+            )
+        )
+        with patch("claim_checker.fact_checker._create_client", return_value=fake_client):
+            top = get_top_models(2)
+
+        self.assertEqual(top, ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"])
 
     def test_fact_check_page_stream_falls_back_and_emits_chunks_then_done(self) -> None:
         def fake_generate_content_stream(*, model: str, contents: str, config: object = None, **kwargs: object):

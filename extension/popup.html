@@ -45,9 +45,19 @@
         <span class="page-label">Current Page</span>
         <span id="pageTitle" class="page-title">Loading tab...</span>
       </div>
-      <button id="scanBtn" class="btn btn-primary">
-        Scan &amp; Fact-Check Page
-      </button>
+      <div class="scan-controls">
+        <div id="modelSelector" class="model-selector" role="group" aria-label="Select model">
+          <button type="button" class="model-btn active" data-model="gemini-3.5-flash-lite" aria-pressed="true">
+            gemini-3.5-flash-lite
+          </button>
+          <button type="button" class="model-btn" data-model="gemini-3.1-flash-lite" aria-pressed="false">
+            gemini-3.1-flash-lite
+          </button>
+        </div>
+        <button id="scanBtn" class="btn btn-primary">
+          Scan &amp; Fact-Check Page
+        </button>
+      </div>
     </section>
 
     <section id="loadingState" class="status-box hidden">

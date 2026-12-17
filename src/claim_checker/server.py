@@ -10,10 +10,26 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
-from claim_checker.config import DEFAULT_HOST, DEFAULT_PORT, MODEL_ID, get_api_key
-from claim_checker.fact_checker import fact_check_page, fact_check_page_stream
+from claim_checker.config import DEFAULT_HOST, DEFAULT_PORT, FREE_TEXT_MODELS, MODEL_ID, get_api_key
+from claim_checker.fact_checker import fact_check_page, fact_check_page_stream, get_top_models
 
 logger = logging.getLogger(__name__)
+
+_TOP_MODELS_CACHE_TTL = 60.0
+_cached_top_models: list[str] = list(FREE_TEXT_MODELS[:2])
+_cached_top_models_at: float = 0.0
+
+
+def _get_top_models() -> list[str]:
+    """Return cached top 2 available free models, refreshing periodically."""
+    global _cached_top_models, _cached_top_models_at
+    now = time.monotonic()
+    if not _cached_top_models_at or (now - _cached_top_models_at) >= _TOP_MODELS_CACHE_TTL:
+        models = get_top_models(2)
+        if models:
+            _cached_top_models = models
+        _cached_top_models_at = now
+    return list(_cached_top_models)
 
 
 class FactCheckHandler(BaseHTTPRequestHandler):
@@ -51,7 +67,15 @@ class FactCheckHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         if self.path == "/health":
-            self._send_json(200, {"status": "ok", "model": MODEL_ID})
+            top_models = _get_top_models()
+            self._send_json(
+                200,
+                {
+                    "status": "ok",
+                    "model": top_models[0] if top_models else MODEL_ID,
+                    "models": top_models,
+                },
+            )
             return
         self._send_json(404, {"error": "Not found"})
 
@@ -73,6 +97,7 @@ class FactCheckHandler(BaseHTTPRequestHandler):
         page_text = (data.get("pageText") or "").strip()
         page_title = (data.get("pageTitle") or "").strip()
         page_url = (data.get("pageUrl") or "").strip()
+        selected_model = (data.get("model") or "").strip() or MODEL_ID
 
         if not page_text:
             logger.warning("Rejected request: missing pageText.")
@@ -87,6 +112,7 @@ class FactCheckHandler(BaseHTTPRequestHandler):
                     page_text=page_text,
                     page_title=page_title,
                     page_url=page_url,
+                    model=selected_model,
                 ):
                     self._send_sse_event(event)
                 logger.info("Streaming fact-check finished in %.2fs.", time.monotonic() - started)
@@ -105,6 +131,7 @@ class FactCheckHandler(BaseHTTPRequestHandler):
                 page_text=page_text,
                 page_title=page_title,
                 page_url=page_url,
+                model=selected_model,
             )
         except Exception as exc:
             elapsed = time.monotonic() - started

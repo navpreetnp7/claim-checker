@@ -114,6 +114,17 @@ def get_available_text_models(
     return ordered
 
 
+def get_top_models(limit: int = 2) -> list[str]:
+    """Return the top `limit` available free-tier text models."""
+    try:
+        client = _create_client()
+        models = get_available_text_models(client, primary_model=MODEL_ID)
+    except Exception as exc:
+        logger.warning("Could not query top models (%s); using FREE_TEXT_MODELS.", exc)
+        models = list(FREE_TEXT_MODELS)
+    return models[:limit]
+
+
 def _generate_with_model_fallback(
     client: genai.Client,
     contents: str,

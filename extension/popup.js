@@ -10,7 +10,10 @@ const saveUrlBtn = document.getElementById("saveUrlBtn");
 const urlStatus = document.getElementById("urlStatus");
 const serverStatusBadge = document.getElementById("serverStatusBadge");
 
+const DEFAULT_TOP_MODELS = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"];
+
 const pageTitleEl = document.getElementById("pageTitle");
+const modelSelector = document.getElementById("modelSelector");
 const scanBtn = document.getElementById("scanBtn");
 const loadingState = document.getElementById("loadingState");
 const loadingTitle = document.getElementById("loadingTitle");
@@ -26,6 +29,8 @@ const groundingSection = document.getElementById("groundingSection");
 const groundingList = document.getElementById("groundingList");
 
 let activeTab = null;
+let availableModels = [...DEFAULT_TOP_MODELS];
+let selectedModel = DEFAULT_TOP_MODELS[0];
 
 function getScoreClass(score) {
   const num = Number(score);
@@ -49,6 +54,38 @@ function setLoading(isLoading, titleText = "Scanning webpage text...") {
   loadingTitle.textContent = titleText;
   loadingState.classList.toggle("hidden", !isLoading);
   scanBtn.disabled = isLoading;
+  modelSelector.querySelectorAll(".model-btn").forEach((btn) => {
+    btn.disabled = isLoading;
+  });
+}
+
+function renderModelButtons(models) {
+  const topTwo = Array.isArray(models) && models.length > 0
+    ? models.slice(0, 2)
+    : [...DEFAULT_TOP_MODELS];
+  availableModels = topTwo;
+
+  if (!availableModels.includes(selectedModel)) {
+    selectedModel = availableModels[0];
+  }
+
+  modelSelector.innerHTML = "";
+  for (const modelName of availableModels) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    const isActive = modelName === selectedModel;
+    btn.className = `model-btn${isActive ? " active" : ""}`;
+    btn.dataset.model = modelName;
+    btn.setAttribute("aria-pressed", String(isActive));
+    btn.textContent = modelName;
+    btn.title = `Use ${modelName}`;
+    btn.addEventListener("click", async () => {
+      selectedModel = modelName;
+      renderModelButtons(availableModels);
+      await chrome.storage.local.set({ selectedModel });
+    });
+    modelSelector.appendChild(btn);
+  }
 }
 
 function streamText(targetEl, text) {
@@ -108,6 +145,9 @@ async function refreshServerStatus(backendUrl) {
   if (res?.ok) {
     serverStatusBadge.className = "server-badge server-online";
     serverStatusBadge.textContent = ".env Connected";
+    if (Array.isArray(res.health?.models) && res.health.models.length > 0) {
+      renderModelButtons(res.health.models);
+    }
   } else {
     serverStatusBadge.className = "server-badge server-offline";
     serverStatusBadge.textContent = "Server Offline";
@@ -286,10 +326,15 @@ function extractPageTextInTab() {
 }
 
 async function init() {
-  const [{ backendUrl }, tabs] = await Promise.all([
-    chrome.storage.local.get(["backendUrl"]),
+  const [{ backendUrl, selectedModel: storedModel }, tabs] = await Promise.all([
+    chrome.storage.local.get(["backendUrl", "selectedModel"]),
     chrome.tabs.query({ active: true, currentWindow: true }),
   ]);
+
+  if (storedModel) {
+    selectedModel = storedModel;
+  }
+  renderModelButtons(availableModels);
 
   const effectiveUrl = backendUrl || DEFAULT_BACKEND_URL;
   backendUrlInput.value = effectiveUrl;
@@ -359,6 +404,7 @@ scanBtn.addEventListener("click", async () => {
           pageTitle: activeTab.title || "",
           pageUrl: activeTab.url || "",
           pageText,
+          model: selectedModel,
         }),
       });
     } catch {
