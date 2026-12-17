@@ -73,6 +73,15 @@ claim-checker "Explain how fact-checking works in 2 sentences."
 
 Or run `claim-checker` with no arguments for interactive input.
 
+## Scan Metrics
+
+The local server records every scan in `~/.claim-checker/` (`%USERPROFILE%\.claim-checker\` on Windows):
+
+- `results.md`: summary tables, rebuilt after each scan. Copy them into this README.
+- `runs.jsonl`: one line per scan with the site hostname, success, latency, tokens, estimated cost and each model call. No page text or full URLs.
+
+Set `CLAIM_CHECKER_METRICS_DIR` to use another folder. Delete `runs.jsonl` to start a fresh measurement. Scans abandoned by closing the popup are not recorded. Cost is an estimate from the price list in `metrics.py`.
+
 ## Running Tests
 
 ```powershell

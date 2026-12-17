@@ -13,6 +13,7 @@ from google.genai import types
 from pydantic import BaseModel, Field, ValidationError
 
 from claim_checker.config import FREE_TEXT_MODELS, MODEL_ID, get_api_key
+from claim_checker.metrics import ScanRecorder
 
 logger = logging.getLogger(__name__)
 
@@ -131,6 +132,7 @@ def _generate_with_model_fallback(
     model: str = MODEL_ID,
     config: types.GenerateContentConfig | None = None,
     models: list[str] | None = None,
+    recorder: ScanRecorder | None = None,
 ) -> tuple[Any, str]:
     """Try available free text models in order until one succeeds without error."""
     candidates = models if models is not None else get_available_text_models(client, primary_model=model)
@@ -147,6 +149,13 @@ def _generate_with_model_fallback(
                 kwargs["config"] = config
             response = client.models.generate_content(**kwargs)
             elapsed = time.monotonic() - started
+            if recorder:
+                recorder.add_attempt(
+                    candidate,
+                    bool(getattr(response, "text", None)),
+                    elapsed,
+                    getattr(response, "usage_metadata", None),
+                )
             logger.info("[%d/%d] Model '%s' succeeded in %.2fs.", idx, total, candidate, elapsed)
             return response, candidate
         except Exception as exc:
@@ -161,6 +170,8 @@ def _generate_with_model_fallback(
                 exc,
             )
             last_error = exc
+            if recorder:
+                recorder.add_attempt(candidate, False, elapsed)
             continue
 
     if last_error is not None:
@@ -320,6 +331,7 @@ def fact_check_page(
     page_title: str = "",
     page_url: str = "",
     model: str = MODEL_ID,
+    recorder: ScanRecorder | None = None,
 ) -> dict[str, Any]:
     """Fact-check webpage text using a free-tier Gemini/Gemma text model."""
     if not page_text or not page_text.strip():
@@ -342,6 +354,7 @@ def fact_check_page(
         contents=prompt,
         model=model,
         config=config,
+        recorder=recorder,
     )
 
     raw_text = (response.text or "").strip()
@@ -352,7 +365,11 @@ def fact_check_page(
     logger.info("Validating JSON schema (%d chars) from '%s'...", len(raw_text), used_model)
     try:
         parsed = validate_fact_check_response(raw_text)
+        if recorder:
+            recorder.mark_json(True)
     except (ValueError, ValidationError) as val_err:
+        if recorder:
+            recorder.mark_json(False)
         logger.warning(
             "Schema validation failed for '%s' (%s). Retrying once with error feedback...",
             used_model,
@@ -364,13 +381,18 @@ def fact_check_page(
             contents=retry_prompt,
             model=used_model,
             config=config,
+            recorder=recorder,
         )
         retry_raw_text = (response.text or "").strip()
         if not retry_raw_text:
             raise RuntimeError("Gemini returned an empty response on validation retry.")
         try:
             parsed = validate_fact_check_response(retry_raw_text)
+            if recorder:
+                recorder.mark_json(True)
         except (ValueError, ValidationError) as retry_err:
+            if recorder:
+                recorder.mark_json(False)
             raise ValueError(f"Schema validation failed after retry: {retry_err}") from retry_err
 
     logger.info(
@@ -395,6 +417,7 @@ def _stream_single_attempt(
     prompt: str,
     candidates: list[str],
     config: types.GenerateContentConfig,
+    recorder: ScanRecorder | None = None,
 ) -> Iterator[tuple[dict[str, Any], str | None, str | None]]:
     """Stream chunks from the first succeeding model, yielding (event, raw_text, used_model)."""
     total = len(candidates)
@@ -404,6 +427,7 @@ def _stream_single_attempt(
         started = time.monotonic()
         emitted_any = False
         chunks: list[str] = []
+        usage: Any = None
         logger.info("[%d/%d] Starting generate_content_stream with model '%s'...", idx, total, candidate)
         yield ({"type": "status", "model": candidate, "message": f"Generating with {candidate}..."}, None, None)
 
@@ -414,6 +438,7 @@ def _stream_single_attempt(
                 config=config,
             )
             for chunk in stream:
+                usage = getattr(chunk, "usage_metadata", None) or usage
                 text = getattr(chunk, "text", None) or ""
                 if text:
                     emitted_any = True
@@ -425,6 +450,8 @@ def _stream_single_attempt(
                 raise RuntimeError("Gemini returned an empty response.")
 
             elapsed = time.monotonic() - started
+            if recorder:
+                recorder.add_attempt(candidate, True, elapsed, usage)
             logger.info("[%d/%d] Streaming model '%s' completed in %.2fs.", idx, total, candidate, elapsed)
             yield ({"type": "_complete"}, raw_text, candidate)
             return
@@ -440,6 +467,8 @@ def _stream_single_attempt(
                 exc,
             )
             last_error = exc
+            if recorder:
+                recorder.add_attempt(candidate, False, elapsed, usage)
             if emitted_any:
                 yield ({"type": "reset"}, None, None)
             continue
@@ -454,6 +483,7 @@ def fact_check_page_stream(
     page_title: str = "",
     page_url: str = "",
     model: str = MODEL_ID,
+    recorder: ScanRecorder | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Stream fact-check chunks from free-tier models, validate schema, and retry once on failure."""
     if not page_text or not page_text.strip():
@@ -473,7 +503,9 @@ def fact_check_page_stream(
 
     raw_text = ""
     used_model = model
-    for event, completed_text, completed_model in _stream_single_attempt(client, prompt, candidates, config):
+    for event, completed_text, completed_model in _stream_single_attempt(
+        client, prompt, candidates, config, recorder
+    ):
         if event.get("type") == "_complete":
             raw_text = completed_text or ""
             used_model = completed_model or model
@@ -482,7 +514,11 @@ def fact_check_page_stream(
 
     try:
         parsed = validate_fact_check_response(raw_text)
+        if recorder:
+            recorder.mark_json(True)
     except (ValueError, ValidationError) as val_err:
+        if recorder:
+            recorder.mark_json(False)
         logger.warning(
             "Streaming schema validation failed for '%s' (%s). Retrying once with error feedback...",
             used_model,
@@ -495,7 +531,7 @@ def fact_check_page_stream(
         retry_candidates = [used_model] + [c for c in candidates if c != used_model]
         retry_raw_text = ""
         for event, completed_text, completed_model in _stream_single_attempt(
-            client, retry_prompt, retry_candidates, config
+            client, retry_prompt, retry_candidates, config, recorder
         ):
             if event.get("type") == "_complete":
                 retry_raw_text = completed_text or ""
@@ -505,7 +541,11 @@ def fact_check_page_stream(
 
         try:
             parsed = validate_fact_check_response(retry_raw_text)
+            if recorder:
+                recorder.mark_json(True)
         except (ValueError, ValidationError) as retry_err:
+            if recorder:
+                recorder.mark_json(False)
             raise ValueError(f"Schema validation failed after retry: {retry_err}") from retry_err
 
     result = {

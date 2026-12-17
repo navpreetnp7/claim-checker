@@ -12,6 +12,7 @@ from typing import Any
 
 from claim_checker.config import DEFAULT_HOST, DEFAULT_PORT, FREE_TEXT_MODELS, MODEL_ID, get_api_key
 from claim_checker.fact_checker import fact_check_page, fact_check_page_stream, get_top_models
+from claim_checker.metrics import ScanRecorder, metrics_dir
 
 logger = logging.getLogger(__name__)
 
@@ -107,16 +108,24 @@ class FactCheckHandler(BaseHTTPRequestHandler):
         if self.path == "/api/fact-check/stream":
             self._send_sse_headers()
             started = time.monotonic()
+            recorder = ScanRecorder(page_url)
             try:
                 for event in fact_check_page_stream(
                     page_text=page_text,
                     page_title=page_title,
                     page_url=page_url,
                     model=selected_model,
+                    recorder=recorder,
                 ):
+                    if event.get("type") == "done":
+                        recorder.save(success=True)
                     self._send_sse_event(event)
                 logger.info("Streaming fact-check finished in %.2fs.", time.monotonic() - started)
+            except ConnectionError:
+                # The popup was closed mid-scan: neither a success nor a model failure.
+                logger.info("Client disconnected; scan not recorded.")
             except Exception as exc:
+                recorder.save(success=False)
                 elapsed = time.monotonic() - started
                 logger.error("Streaming fact-check failed after %.2fs: %s", elapsed, exc)
                 try:
@@ -126,19 +135,23 @@ class FactCheckHandler(BaseHTTPRequestHandler):
             return
 
         started = time.monotonic()
+        recorder = ScanRecorder(page_url)
         try:
             result = fact_check_page(
                 page_text=page_text,
                 page_title=page_title,
                 page_url=page_url,
                 model=selected_model,
+                recorder=recorder,
             )
         except Exception as exc:
+            recorder.save(success=False)
             elapsed = time.monotonic() - started
             logger.error("Fact-check failed after %.2fs: %s", elapsed, exc)
             self._send_json(500, {"error": str(exc)})
             return
 
+        recorder.save(success=True)
         elapsed = time.monotonic() - started
         logger.info(
             "Fact-check succeeded in %.2fs (model=%s, score=%s).",
@@ -162,6 +175,7 @@ def run_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> None:
     )
     get_api_key()
     server = ThreadingHTTPServer((host, port), FactCheckHandler)
+    logger.info("Scan metrics are saved to %s", metrics_dir())
     logger.info("Claim Checker server running at http://%s:%s (primary model: %s)", host, port, MODEL_ID)
     try:
         server.serve_forever()
